@@ -1,0 +1,52 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/app:/app/app
+      - backend-data:/app/data
+    env_file: .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      chromadb:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend/src:/app/src
+    environment:
+      # Vite proxy runs inside this container; use Compose DNS, not localhost.
+      - VITE_DEV_BACKEND_ORIGIN=http://backend:8000
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  chromadb:
+    image: chromadb/chroma:latest
+    ports:
+      - "8100:8000"
+    volumes:
+      # Chroma prints persist_path "/data" on startup; mount there for persistence.
+      - chroma-data:/data
+    environment:
+      - IS_PERSISTENT=TRUE
+      - ANONYMIZED_TELEMETRY=FALSE
+    healthcheck:
+      # The upstream image may not include curl/wget/python. Use a dependency-free
+      # TCP check via bash's /dev/tcp to confirm the port is accepting connections.
+      test: [ "CMD", "/bin/bash", "-lc", "</dev/tcp/localhost/8000" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  backend-data:
+  chroma-data:
