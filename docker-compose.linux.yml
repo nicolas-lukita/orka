@@ -1,0 +1,9 @@
+services:
+  backend:
+    network_mode: host
+
+  frontend:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - VITE_DEV_BACKEND_ORIGIN=http://host.docker.internal:8000
