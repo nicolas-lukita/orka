@@ -29,27 +29,162 @@ Pull the required models:
 
 ```bash
 ollama pull qwen2.5:7b
+ollama pull qwen2.5-coder:7b
 ollama pull nomic-embed-text
 ```
 
-## Quick Start
+# Quick Start
 
-1. Clone and configure:
+## 1. Clone and configure:
 
 ```bash
 cp .env.example .env
 # Edit .env if needed (defaults work out of the box)
 ```
 
-2. Start all services:
+## 2. Configure Ollama connection
+
+Orka supports both macOS and Linux, but Docker networking behaves differently between them.
+
+### macOS / Docker Desktop
+
+No additional setup required.
+
+Use the default `.env`:
+
+```env
+OLLAMA_BASE_URL=http://host.docker.internal:11434
+```
+
+Run normally:
 
 ```bash
 docker compose up --build
 ```
 
-3. Open the UI at **http://localhost:3000**
+---
 
-The backend API is at http://localhost:8000 and the health check at http://localhost:8000/health.
+### Linux
+
+Linux containers cannot automatically access host services through `host.docker.internal` the same way Docker Desktop does.
+
+The recommended Linux setup is:
+
+- Run Ollama directly on the host
+- Run the backend container in `host` networking mode
+- Connect to Ollama through `localhost`
+
+---
+
+### Linux setup steps
+
+#### 1. Make Ollama listen outside localhost
+
+Create a systemd override:
+
+```bash
+sudo systemctl edit ollama
+```
+
+Add:
+
+```ini
+[Service]
+Environment="OLLAMA_HOST=0.0.0.0:11434"
+```
+
+Then reload and restart:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart ollama
+```
+
+Verify:
+
+```bash
+ss -tulpn | grep 11434
+```
+
+You should see:
+
+```text
+0.0.0.0:11434
+```
+
+Test:
+
+```bash
+curl http://localhost:11434
+```
+
+Expected response:
+
+```text
+Ollama is running
+```
+
+---
+
+#### 2. Create a Linux-specific Docker Compose override
+
+Create `docker-compose.linux.yml`:
+
+```yaml
+services:
+  backend:
+    network_mode: host
+
+  frontend:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - VITE_DEV_BACKEND_ORIGIN=http://host.docker.internal:8000
+```
+
+---
+
+#### 3. Update `.env`
+
+For Linux:
+
+```env
+OLLAMA_BASE_URL=http://localhost:11434
+```
+
+Why `localhost`?
+
+Because `network_mode: host` makes the backend container share the host network namespace directly.
+
+---
+
+#### 4. Start services
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.linux.yml up --build
+```
+
+
+## 3. Open the UI
+
+Frontend:
+
+```text
+http://localhost:3000
+```
+
+Backend API:
+
+```text
+http://localhost:8000
+```
+
+Health check:
+
+```text
+http://localhost:8000/health
+```
+
 
 ## Configuration
 
@@ -62,7 +197,7 @@ Key options:
 | `OLLAMA_BASE_URL`  | `http://host.docker.internal:11434` | Ollama server URL                         |
 | `MASTER_MODEL`     | `qwen2.5:7b`                        | Model for the master/orchestrator agent   |
 | `RESEARCHER_MODEL` | `qwen2.5:7b`                        | Model for the researcher agent            |
-| `CODER_MODEL`      | `qwen2.5:7b`                        | Model for the coder agent                 |
+| `CODER_MODEL`      | `qwen2.5-coder:7b`                  | Model for the coder agent                 |
 | `EMBEDDING_MODEL`  | `nomic-embed-text`                  | Model for RAG embeddings                  |
 | `SEARCH_PROVIDER`  | `duckduckgo`                        | Search provider (`duckduckgo` or `brave`) |
 | `BRAVE_API_KEY`    | (empty)                             | Brave Search API key (optional fallback)  |
@@ -92,17 +227,31 @@ To swap a model, just change the env var and restart -- no code changes needed.
 
 Run backend and frontend separately for development:
 
-```bash
-# Backend
-cd backend
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
 
-# Frontend (node 20)
+### Backend
+
+```bash
+cd backend
+
+python -m venv .venv
+source .venv/bin/activate
+
+pip install -r requirements.txt
+
+uvicorn app.main:app --reload --port 8000
+```
+
+### Frontend
+
+Requires Node.js 20+.
+
+```bash
 cd frontend
+
 npm install
 npm run dev
 ```
+---
 
 ## API
 
@@ -113,3 +262,66 @@ npm run dev
 | `GET/POST/DELETE` | `/api/sessions`         | Session CRUD                 |
 | `POST/GET/DELETE` | `/api/documents`        | Document management (RAG)    |
 | `GET/PUT`         | `/api/settings/agents`  | Agent model configuration    |
+
+
+---
+
+
+# Troubleshooting
+
+## Ollama connection errors
+
+Example:
+
+```text
+ConnectError | All connection attempts failed
+```
+
+Common causes:
+
+- Ollama is not running
+- Wrong `OLLAMA_BASE_URL`
+- Linux host networking not configured
+- Ollama still bound to `127.0.0.1`
+- Using Linux without the override compose file
+
+Verify Ollama:
+
+```bash
+curl http://localhost:11434
+```
+
+Verify models:
+
+```bash
+curl http://localhost:11434/api/tags
+```
+
+---
+
+## Frontend proxy errors
+
+Example:
+
+```text
+http proxy error
+getaddrinfo ENOTFOUND backend
+```
+
+Usually caused by:
+
+- Using `network_mode: host` while frontend still points to `backend`
+- Incorrect `VITE_DEV_BACKEND_ORIGIN`
+- Missing `extra_hosts` entry on Linux
+
+Linux override should use:
+
+```yaml
+frontend:
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  environment:
+    - VITE_DEV_BACKEND_ORIGIN=http://host.docker.internal:8000
+```
+
+---
