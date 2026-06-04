@@ -30,4 +30,6 @@ def register_agent(role: str, cls: type[BaseAgent]):
 
 
 def list_agents() -> dict[str, str]:
-    return {role: settings.get_agent_model(role) for role in _AGENT_CLASSES}
+    agents = {role: settings.get_agent_model(role) for role in _AGENT_CLASSES}
+    agents["reviewer"] = settings.REVIEWER_MODEL
+    return agents

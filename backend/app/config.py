@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     MASTER_MODEL: str = "qwen2.5:7b"
     RESEARCHER_MODEL: str = "qwen2.5:7b"
     CODER_MODEL: str = "qwen2.5:7b"
+    REVIEWER_MODEL: str = "qwen2.5:7b"
+    # Max times the reviewer may ask to re-run sub-agents after the first synthesis.
+    REVIEW_MAX_AGENT_REDOS: int = 3
     EMBEDDING_MODEL: str = "nomic-embed-text"
 
     BRAVE_API_KEY: str = ""
@@ -57,6 +60,7 @@ class Settings(BaseSettings):
             "master": self.MASTER_MODEL,
             "researcher": self.RESEARCHER_MODEL,
             "coder": self.CODER_MODEL,
+            "reviewer": self.REVIEWER_MODEL,
         }
         return model_map.get(role, self.MASTER_MODEL)
 

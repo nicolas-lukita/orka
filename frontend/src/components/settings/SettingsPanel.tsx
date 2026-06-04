@@ -8,7 +8,7 @@ export default function SettingsPanel() {
   const { toggleSettings } = useChatStore();
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
-  const [models, setModels] = useState({ master: '', researcher: '', coder: '' });
+  const [models, setModels] = useState({ master: '', researcher: '', coder: '', reviewer: '' });
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -25,6 +25,7 @@ export default function SettingsPanel() {
         master: s.agents.master || '',
         researcher: s.agents.researcher || '',
         coder: s.agents.coder || '',
+        reviewer: s.agents.reviewer || '',
       });
       setDocuments(d);
     } catch (e) {
@@ -80,7 +81,7 @@ export default function SettingsPanel() {
           <section>
             <h3 className="text-sm font-medium text-dark-200 mb-3">Agent Models</h3>
             <div className="space-y-3">
-              {(['master', 'researcher', 'coder'] as const).map((role) => (
+              {(['master', 'researcher', 'coder', 'reviewer'] as const).map((role) => (
                 <div key={role}>
                   <label className="block text-xs text-dark-400 mb-1 capitalize">{role} Agent</label>
                   <input
