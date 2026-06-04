@@ -10,15 +10,22 @@ User → Master Agent → decides routing:
   ├─ Researcher Agent (web search, RAG)
   ├─ Coder Agent (code generation, file ops)
   └─ Both (parallel execution)
-→ Collect results → Master synthesizes final answer
+→ Collect results → Master synthesizes draft answer
+→ Reviewer Agent grades the draft:
+  ├─ approve         → send as-is
+  ├─ minor_edit      → reviewer polishes and sends
+  └─ redo            → re-run sub-agents with feedback
+                       (up to REVIEW_MAX_AGENT_REDOS = 3 extra runs;
+                        then reviewer picks the best draft and tweaks it)
+→ Final answer
 ```
 
 **Stack:** Python/FastAPI backend, React/TypeScript frontend, Ollama LLM inference, ChromaDB for RAG, SQLite for persistence.
 
 ## Documentation
 
-- **[Backend overview (for newcomers / non-Python)](docs/backend-overview-for-beginners.md)** — what the server does, how it fits together, how to run it  
-- **[Adding sub-agents](docs/adding-subagents.md)** — extend planner + dispatcher with new roles  
+- **[Backend overview](docs/backend-overview.md)** — what the server does, how it fits together, how to run it
+- **[Adding sub-agents](docs/adding-subagents.md)** — extend planner + dispatcher with new roles
 
 ## Prerequisites
 
@@ -164,7 +171,6 @@ Because `network_mode: host` makes the backend container share the host network 
 docker compose -f docker-compose.yml -f docker-compose.linux.yml up --build
 ```
 
-
 ## 3. Open the UI
 
 Frontend:
@@ -185,48 +191,49 @@ Health check:
 http://localhost:8000/health
 ```
 
-
 ## Configuration
 
 All settings are in `.env`. **Pydantic loads `.env` over `app/config.py` defaults** — if you still see old timeouts in errors, your `.env` is overriding the code defaults.
 
 Key options:
 
-| Variable           | Default                             | Description                               |
-| ------------------ | ----------------------------------- | ----------------------------------------- |
-| `OLLAMA_BASE_URL`  | `http://host.docker.internal:11434` | Ollama server URL                         |
-| `MASTER_MODEL`     | `qwen2.5:7b`                        | Model for the master/orchestrator agent   |
-| `RESEARCHER_MODEL` | `qwen2.5:7b`                        | Model for the researcher agent            |
-| `CODER_MODEL`      | `qwen2.5-coder:7b`                  | Model for the coder agent                 |
-| `EMBEDDING_MODEL`  | `nomic-embed-text`                  | Model for RAG embeddings                  |
-| `SEARCH_PROVIDER`  | `duckduckgo`                        | Search provider (`duckduckgo` or `brave`) |
-| `BRAVE_API_KEY`    | (empty)                             | Brave Search API key (optional fallback)  |
+| Variable           | Default                             | Description                                |
+| ------------------ | ----------------------------------- | ------------------------------------------ |
+| `OLLAMA_BASE_URL`  | `http://host.docker.internal:11434` | Ollama server URL                          |
+| `MASTER_MODEL`     | `qwen2.5:7b`                        | Model for the master/orchestrator agent    |
+| `RESEARCHER_MODEL` | `qwen2.5:7b`                        | Model for the researcher agent             |
+| `CODER_MODEL`      | `qwen2.5-coder:7b`                  | Model for the coder agent                  |
+| `REVIEWER_MODEL`   | `qwen2.5:7b`                        | Model for the reviewer / final-check agent |
+| `EMBEDDING_MODEL`  | `nomic-embed-text`                  | Model for RAG embeddings                   |
+| `SEARCH_PROVIDER`  | `duckduckgo`                        | Search provider (`duckduckgo` or `brave`)  |
+| `BRAVE_API_KEY`    | (empty)                             | Brave Search API key (optional fallback)   |
 
 To swap a model, just change the env var and restart -- no code changes needed.
 
 ### Safety Limits
 
-| Variable                | Default | Description                         |
-| ----------------------- | ------- | ----------------------------------- |
-| `AGENT_MAX_ITERATIONS`  | `10`    | Max ReAct loop iterations per agent |
-| `AGENT_MAX_TOOL_CALLS`  | `8`     | Max tool invocations per agent call |
-| `AGENT_TIMEOUT_SECONDS` | `3600`  | Hard wall-clock timeout per agent run in seconds (1h default; keep **>** `LLM_REQUEST_TIMEOUT`) |
-| `LLM_REQUEST_TIMEOUT`   | `900`   | httpx read timeout per Ollama request in seconds (15m default; raise in `.env` if needed)        |
+| Variable                 | Default | Description                                                                                                                                                                      |
+| ------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AGENT_MAX_ITERATIONS`   | `10`    | Max ReAct loop iterations per agent                                                                                                                                              |
+| `AGENT_MAX_TOOL_CALLS`   | `8`     | Max tool invocations per agent call                                                                                                                                              |
+| `AGENT_TIMEOUT_SECONDS`  | `3600`  | Hard wall-clock timeout per agent run in seconds (1h default; keep **>** `LLM_REQUEST_TIMEOUT`)                                                                                  |
+| `LLM_REQUEST_TIMEOUT`    | `900`   | httpx read timeout per Ollama request in seconds (15m default; raise in `.env` if needed)                                                                                        |
+| `REVIEW_MAX_AGENT_REDOS` | `3`     | Max reviewer-requested full re-runs of sub-agents after the first synthesis. After this limit the reviewer picks the best draft and polishes it instead of running another redo. |
 
 ## Features
 
 - **Multi-agent orchestration** -- Master agent analyzes queries and delegates to specialized agents
+- **Reviewer-gated answers** -- Reviewer agent grades every draft (`approve` / `minor_edit` / `redo`), can polish small issues itself, and forces up to 3 sub-agent redos before merging the best draft as a fallback
 - **Web search** -- DuckDuckGo (free) with Brave Search API fallback
 - **RAG** -- Upload documents, they're chunked, embedded, and searchable
 - **Session memory** -- Sliding window + summary strategy keeps context across long conversations
 - **Code assistance** -- Coder agent reads/writes files and provides code suggestions
-- **Real-time UI** -- WebSocket streaming shows agent activity as it happens
+- **Real-time UI** -- WebSocket streaming shows agent activity (including the reviewer) as it happens
 - **Configurable models** -- Swap any agent's model via environment variables
 
 ## Development
 
 Run backend and frontend separately for development:
-
 
 ### Backend
 
@@ -251,6 +258,7 @@ cd frontend
 npm install
 npm run dev
 ```
+
 ---
 
 ## API
@@ -263,9 +271,7 @@ npm run dev
 | `POST/GET/DELETE` | `/api/documents`        | Document management (RAG)    |
 | `GET/PUT`         | `/api/settings/agents`  | Agent model configuration    |
 
-
 ---
-
 
 # Troubleshooting
 
