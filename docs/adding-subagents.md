@@ -11,6 +11,7 @@ This guide explains how specialized agents (“sub-agents”) are wired today an
 3. **Registry** (`app/agents/registry.py`) maps a **string role** (e.g. `"researcher"`) to a `BaseAgent` subclass via `get_agent(role, tools=...)`.
 4. Each agent runs `BaseAgent.run` (`app/agents/base.py`): a ReAct-style loop with Ollama tool calls. Tools are plain Python classes implementing `BaseTool` (`app/tools/base.py`).
 5. **Synthesizer** (`app/orchestration/synthesizer.py`) merges agent outputs (or returns a single agent’s text when only one ran successfully).
+6. **Reviewer** (`app/orchestration/reviewer.py`) grades each draft (`approve` / `minor_edit` / `redo`), may re-run dispatch + synthesize up to `REVIEW_MAX_AGENT_REDOS` times, then merges the best draft if needed. This is **not** a planner `action` and **not** a `BaseAgent` — see [Built-in reviewer](#built-in-reviewer-not-a-planner-action) below.
 
 The **frontend** only sees WebSocket events (`agent_start`, `tool_call`, `agent_done`, `final_answer`, etc.); it does not hard-code agent names beyond displaying whatever string the backend sends.
 
@@ -41,39 +42,58 @@ The synthesizer already formats arbitrary keys in `dispatch_result.agent_respons
 
 ---
 
-## Step-by-step: add a sub-agent named `reviewer`
+## Built-in reviewer (not a planner action)
 
-Below is a concrete pattern. Rename `reviewer` / files as you like.
+Orka already runs a **reviewer** after every synthesized draft. It lives in orchestration only:
+
+| Piece | Location |
+|--------|-----------|
+| Review loop | `app/orchestration/reviewer.py` — `produce_answer_with_review()` |
+| Verdict / merge prompts | `app/llm/prompts.py` — `REVIEWER_VERDICT_PROMPT`, `REVIEWER_MERGE_PROMPT` |
+| Model + redo limit | `REVIEWER_MODEL`, `REVIEW_MAX_AGENT_REDOS` in `app/config.py` |
+| Settings UI | `reviewer` in `list_agents()` / `AgentModelUpdate` (no `BaseAgent` class) |
+
+Flow: **dispatch → synthesize → reviewer JSON verdict**. On `redo`, feedback is passed into the next `synthesize()` (and direct answers when applicable); sub-agents are dispatched again. After `REVIEW_MAX_AGENT_REDOS` redos, `pick_best_and_polish()` chooses the best draft.
+
+Do **not** add `reviewer` to `PlanDecision.action` or `dispatch()` unless you want a **second**, tool-using reviewer that runs *before* synthesis — that would be a different design from the current post-synthesis gate.
+
+The planner field `needs_review` is legacy in the schema; the reviewer runs for **every** message today, independent of that flag.
+
+---
+
+## Step-by-step: add a tool-using sub-agent (example: `analyst`)
+
+Below is the pattern for a new **ReAct** specialist the master can route to. Pick any role name; `analyst` is only an example.
 
 ### 1. Implement the agent class
 
-Create `app/agents/reviewer.py`:
+Create `app/agents/analyst.py`:
 
 ```python
 from app.agents.base import BaseAgent
-from app.llm.prompts import REVIEWER_SYSTEM_PROMPT  # add in prompts.py
+from app.llm.prompts import ANALYST_SYSTEM_PROMPT  # add in prompts.py
 
 
-class ReviewerAgent(BaseAgent):
-    name = "reviewer"
-    role = "reviewer"
-    system_prompt = REVIEWER_SYSTEM_PROMPT
+class AnalystAgent(BaseAgent):
+    name = "analyst"
+    role = "analyst"
+    system_prompt = ANALYST_SYSTEM_PROMPT
 ```
 
-Add `REVIEWER_SYSTEM_PROMPT` in `app/llm/prompts.py` (instructions + which tools exist, same style as `RESEARCHER_SYSTEM_PROMPT`).
+Add `ANALYST_SYSTEM_PROMPT` in `app/llm/prompts.py` (instructions + which tools exist, same style as `RESEARCHER_SYSTEM_PROMPT`).
 
 ### 2. Register the role
 
 In `app/agents/registry.py`:
 
 ```python
-from app.agents.reviewer import ReviewerAgent
+from app.agents.analyst import AnalystAgent
 
 _AGENT_CLASSES: dict[str, type[BaseAgent]] = {
     "master": MasterAgent,
     "researcher": ResearcherAgent,
     "coder": CoderAgent,
-    "reviewer": ReviewerAgent,
+    "analyst": AnalystAgent,
 }
 ```
 
@@ -81,9 +101,9 @@ Alternatively, without editing this dict, you can register at import time:
 
 ```python
 from app.agents.registry import register_agent
-from app.agents.reviewer import ReviewerAgent
+from app.agents.analyst import AnalystAgent
 
-register_agent("reviewer", ReviewerAgent)
+register_agent("analyst", AnalystAgent)
 ```
 
 (Ensure this runs on startup, e.g. import from `app/main.py`.)
@@ -92,20 +112,20 @@ register_agent("reviewer", ReviewerAgent)
 
 In `app/config.py`:
 
-- Add `REVIEWER_MODEL: str = "qwen2.5:7b"` (or your default).
-- Extend `get_agent_model`’s `model_map` with `"reviewer": self.REVIEWER_MODEL`.
+- Add `ANALYST_MODEL: str = "qwen2.5:7b"` (or your default).
+- Extend `get_agent_model`’s `model_map` with `"analyst": self.ANALYST_MODEL`.
 
 In `.env` / `.env.example`:
 
 ```env
-REVIEWER_MODEL=qwen2.5:7b
+ANALYST_MODEL=qwen2.5:7b
 ```
 
 If the settings UI should edit it, extend `AgentModelUpdate` and `update_agent_settings` in `app/api/settings.py`, and the frontend settings panel if you use it.
 
 ### 4. Add tools (optional)
 
-If the reviewer needs tools, implement them under `app/tools/` (see `SearchTool`, `ReadFileTool` for examples). Build a list, e.g. `_build_reviewer_tools()` in `dispatcher.py`, returning only what this agent should see.
+If the analyst needs tools, implement them under `app/tools/` (see `SearchTool`, `ReadFileTool` for examples). Build a list, e.g. `_build_analyst_tools()` in `dispatcher.py`, returning only what this agent should see.
 
 ### 5. Extend the planner contract
 
@@ -118,34 +138,36 @@ class PlanDecision(BaseModel):
         "researcher",
         "coder",
         "researcher_and_coder",
-        "reviewer",  # new
+        "analyst",  # new
     ]
     ...
-    reviewer_task: str | None = None
+    analyst_task: str | None = None
 ```
 
 Update `MASTER_PLANNER_PROMPT` in `app/llm/prompts.py`:
 
-- Add `"reviewer"` to the allowed `action` list in the JSON example.
-- Add `"reviewer_task"` to the example object.
-- Add decision guidelines for when to pick `reviewer`.
+- Add `"analyst"` to the allowed `action` list in the JSON example.
+- Add `"analyst_task"` to the example object.
+- Add decision guidelines for when to pick `analyst`.
 
-Update the **retry user message** in `plan()` that lists required fields so it includes `reviewer_task`.
+Update the **retry user message** in `plan()` that lists required fields so it includes `analyst_task`.
 
 ### 6. Dispatch the new role
 
 In `app/orchestration/dispatcher.py`:
 
-- Add `_build_reviewer_tools()` if needed.
-- In `dispatch()`, when `decision.action` should run the reviewer (alone or combined), `tasks.append(_run_agent("reviewer", decision.reviewer_task or "...", context, _build_reviewer_tools(), event_callback))`.
+- Add `_build_analyst_tools()` if needed.
+- In `dispatch()`, when `decision.action` should run the analyst (alone or combined), `tasks.append(_run_agent("analyst", decision.analyst_task or "...", context, _build_analyst_tools(), event_callback))`.
 
-For **combined** modes (e.g. researcher + reviewer), follow the same pattern as `researcher_and_coder`: append multiple `_run_agent` coroutines; `asyncio.gather` runs them concurrently.
+For **combined** modes (e.g. researcher + analyst), follow the same pattern as `researcher_and_coder`: append multiple `_run_agent` coroutines; `asyncio.gather` runs them concurrently.
 
 ### 7. Run and verify
 
 - Restart the API (and rebuild Docker if you do not mount `app/` as a volume).
 - Send a message that should trigger the new `action` and confirm WebSocket `agent_start` / `agent_done` show the new role name.
 - Check logs if the planner returns invalid JSON (prompt or schema mismatch).
+
+The post-synthesis **reviewer** will still run on the final draft; you do not need to change `reviewer.py` for a new routed sub-agent unless you want reviewer prompts to mention that role explicitly.
 
 ---
 
@@ -174,6 +196,7 @@ Long threads increase **tokens** sent to the planner, synthesizer, and each agen
 | Routing JSON + parse | `app/orchestration/planner.py`, `MASTER_PLANNER_PROMPT` |
 | Run + tools | `app/orchestration/dispatcher.py`, optional `app/tools/*.py` |
 | Synthesis | Usually unchanged — `app/orchestration/synthesizer.py` |
+| Post-synthesis review | Already wired — `app/orchestration/reviewer.py` (all answers) |
 
 ---
 

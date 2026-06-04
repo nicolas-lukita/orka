@@ -6,20 +6,23 @@
 graph TB
     User["User (Browser)"] -->|HTTP/WebSocket| Frontend["Frontend (React/TS)"]
     Frontend -->|REST + WS| Backend["Backend (FastAPI)"]
-    Backend --> Master["Master Agent"]
-    Master -->|"direct answer"| Synthesizer["Synthesizer"]
+    Backend --> Master["Master Agent (planner)"]
+    Master -->|"direct answer"| Synth["Synthesizer"]
     Master -->|delegates| Researcher["Researcher Agent"]
     Master -->|delegates| Coder["Coder Agent"]
-    Researcher -->|results| Master
-    Coder -->|results| Master
-    Master -->|"optional critique"| Reviewer["Reviewer Agent (future)"]
-    Reviewer -->|feedback| Master
-    Master --> Synthesizer
-    Synthesizer -->|final answer| User
+    Researcher -->|results| Synth
+    Coder -->|results| Synth
+    Synth -->|draft| Reviewer["Reviewer Agent"]
+    Reviewer -->|approve / minor_edit| User
+    Reviewer -->|redo| Master
+    Master -->|re-dispatch| Researcher
+    Master -->|re-dispatch| Coder
 
     Researcher --> Ollama["Ollama (LLM Server)"]
     Coder --> Ollama
     Master --> Ollama
+    Synth --> Ollama
+    Reviewer --> Ollama
 
     Researcher --> SearchTool["Search (DDG/Brave)"]
     Researcher --> RAGTool["RAG (ChromaDB)"]
@@ -37,28 +40,24 @@ This is the core decision flow for every user message:
 
 ```mermaid
 flowchart TD
-    UserMsg["User sends message"] --> Master["Master Agent analyzes"]
-    Master -->|simple/conversational| DirectAnswer["Master answers directly"]
-    Master -->|needs research| CallResearcher["Dispatch to Researcher"]
-    Master -->|needs code| CallCoder["Dispatch to Coder"]
-    Master -->|needs both| CallBoth["Dispatch Researcher + Coder in parallel"]
+    UserMsg["User sends message"] --> Plan["Planner (Master model, JSON)"]
+    Plan -->|direct| SynthDirect["Synthesize / direct answer"]
+    Plan -->|researcher / coder / both| Dispatch["Dispatch sub-agents"]
+    Dispatch --> Synth["Synthesizer (Master model)"]
+    SynthDirect --> Draft["Draft answer"]
+    Synth --> Draft
 
-    CallResearcher --> Collect["Collect results"]
-    CallCoder --> Collect
-    CallBoth --> Collect
-
-    Collect --> ReviewCheck{"Review needed?"}
-    ReviewCheck -->|yes, complex task| ReviewerCritique["Reviewer critiques (future)"]
-    ReviewCheck -->|no, straightforward| Synthesize["Master synthesizes final answer"]
-    ReviewerCritique --> Synthesize
-
-    DirectAnswer --> Response["Stream response to user"]
-    Synthesize --> Response
+    Draft --> Reviewer["Reviewer (REVIEWER_MODEL)"]
+    Reviewer -->|approve or minor_edit| Response["Stream final answer to user"]
+    Reviewer -->|redo| RedoCheck{"Redo count < REVIEW_MAX_AGENT_REDOS?"}
+    RedoCheck -->|yes| Dispatch
+    RedoCheck -->|no| Merge["Reviewer picks best draft + polish"]
+    Merge --> Response
 ```
 
 
 
-The Master Agent uses a single LLM call with structured JSON output to decide the routing. For simple queries ("hi", "what's 2+2"), it responds directly. For anything requiring research or code, it delegates.
+The Master **planner** uses a single LLM call with structured JSON output to decide routing. For simple queries ("hi", "what's 2+2"), it responds directly. For anything requiring research or code, it delegates. After synthesis, the **reviewer** always grades the draft (`approve`, `minor_edit`, or `redo`). Up to `REVIEW_MAX_AGENT_REDOS` (default 3) full re-runs of dispatch + synthesize are allowed; then the reviewer merges the best draft.
 
 ---
 
@@ -105,7 +104,8 @@ orka/
 │   │   ├── orchestration/
 │   │   │   ├── planner.py           # Task decomposition (master decides routing)
 │   │   │   ├── dispatcher.py        # Parallel/sequential agent dispatch
-│   │   │   └── synthesizer.py       # Master merges results into final answer
+│   │   │   ├── synthesizer.py       # Master merges results into draft answer
+│   │   │   └── reviewer.py          # Post-synthesis review, redo loop, merge fallback
 │   │   │
 │   │   ├── tools/
 │   │   │   ├── base.py              # BaseTool ABC
@@ -183,10 +183,11 @@ class Settings(BaseSettings):
     MASTER_MODEL: str = "qwen2.5:7b"
     RESEARCHER_MODEL: str = "qwen2.5:7b"
     CODER_MODEL: str = "qwen2.5:7b"
+    REVIEWER_MODEL: str = "qwen2.5:7b"
+    REVIEW_MAX_AGENT_REDOS: int = 3
     EMBEDDING_MODEL: str = "nomic-embed-text"
 
     # Future agents (uncomment when ready)
-    # REVIEWER_MODEL: str = "qwen2.5:7b"
     # REASONER_MODEL: str = "qwen2.5:7b"
 
     BRAVE_API_KEY: str = ""
@@ -466,20 +467,26 @@ Routing logic:
 
 `backend/app/orchestration/synthesizer.py`:
 
-- After agent results are collected, Master Agent synthesizes a final answer
+- After agent results are collected, Master model synthesizes a **draft** answer
 - Single LLM call: "Given these results from the team, produce the final response"
-- If only one agent was called: may pass through directly or lightly edit
+- If only one agent was called: may pass through directly or lightly edit (skipped when `review_feedback` is set for a redo)
 - If multiple agents: merges research findings with code into coherent response
+- On reviewer **redo**, `review_feedback` is prepended so the next draft addresses the critique
 
-### 6.4 Reviewer (Future)
+### 6.4 Reviewer
 
-Placeholder in the flow -- when `needs_review=true`:
+`backend/app/orchestration/reviewer.py` — `produce_answer_with_review()`:
 
-- Reviewer agent receives the draft answer
-- Critiques for accuracy, completeness, code correctness
-- Returns feedback to Master Agent
-- Master revises the final answer based on critique
-- Not implemented in v1 -- the planner always sets `needs_review=false`
+- Runs after every synthesis (not gated on planner `needs_review`)
+- Uses `REVIEWER_MODEL` (default `qwen2.5:7b`) with JSON-only prompts (`REVIEWER_VERDICT_PROMPT`, `REVIEWER_MERGE_PROMPT`)
+- **Verdicts:**
+  - `approve` — send draft (or reviewer’s `final_answer` if provided)
+  - `minor_edit` — reviewer returns full polished `final_answer`
+  - `redo` — re-run `dispatch()` + `synthesize()` with `redo_feedback` injected
+- **Redo cap:** `REVIEW_MAX_AGENT_REDOS` (default 3) extra full cycles after the first
+- **Fallback:** `pick_best_and_polish()` — all drafts sent to reviewer; returns `chosen_index` + merged `final_answer`
+- WebSocket: `agent_start` / `agent_done` with `agent: "reviewer"` (no tool loop; not a `BaseAgent` subclass)
+- Entry point: `app/api/chat.py` calls `produce_answer_with_review()` instead of separate dispatch + synthesize
 
 ---
 
@@ -508,6 +515,8 @@ Placeholder in the flow -- when `needs_review=true`:
 {"type": "tool_call", "data": {"agent": "researcher", "tool": "web_search", "input": "..."}}
 {"type": "tool_result", "data": {"agent": "researcher", "tool": "web_search", "result": "..."}}
 {"type": "agent_done", "data": {"agent": "researcher", "response": "..."}}
+{"type": "agent_start", "data": {"agent": "reviewer", "task": "Reviewing draft answer"}}
+{"type": "agent_done", "data": {"agent": "reviewer", "response": "[approve] ..."}}
 {"type": "token", "data": {"content": "partial text..."}}
 {"type": "final_answer", "data": {"content": "full answer", "sources": []}}
 {"type": "error", "data": {"message": "..."}}
@@ -552,8 +561,7 @@ TailwindCSS, dark-mode-first. Clean interface inspired by modern chat UIs with t
 
 These are deferred from v1 but the architecture supports them:
 
-- **Reviewer Agent** -- critique pass before final answer (planner already has `needs_review` field)
-- **Reasoner Agent** -- deep analysis, chain-of-thought for complex logic problems
+- **Reasoner Agent** -- deep analysis, chain-of-thought for complex logic problems (routed sub-agent like researcher/coder)
 - **Long-term Memory** -- ChromaDB-backed user preferences, learned patterns across sessions
 - **Code Executor** -- sandboxed execution of generated code with output capture
 - **Democratic Voting** -- multiple agents independently solve, then vote on best answer
@@ -569,7 +577,7 @@ These are deferred from v1 but the architecture supports them:
 3. **Phase 3** -- Tools: Search, FileOps, RAG query
 4. **Phase 4** -- Memory: Session history + summarization
 5. **Phase 5** -- RAG: Embeddings, indexing, retrieval
-6. **Phase 6** -- Orchestration: Planner, dispatcher, synthesizer
+6. **Phase 6** -- Orchestration: Planner, dispatcher, synthesizer, reviewer
 7. **Phase 7** -- API: REST + WebSocket endpoints
 8. **Phase 8** -- Frontend: React UI
 

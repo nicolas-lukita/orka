@@ -8,7 +8,7 @@ This document explains **what the Orka backend is**, **how the pieces fit togeth
 
 - Stores **chat sessions** and **messages** in a small database (SQLite).
 - Talks to **Ollama** (runs on your computer) to run large language models (LLMs).
-- Runs a **multi-step AI workflow**: plan → optional specialist agents → synthesize an answer.
+- Runs a **multi-step AI workflow**: plan → optional specialist agents → synthesize a draft → reviewer gate → final answer (with optional redos).
 - Optionally searches **uploaded documents** (RAG) using **ChromaDB**.
 - Exposes **HTTP APIs** (JSON) and a **WebSocket** channel for live updates in the UI.
 
@@ -44,9 +44,12 @@ Browser (frontend)
               │
               ├─ Save user message (SQLite)
               ├─ Planner (LLM): choose direct / researcher / coder / both
-              ├─ Dispatcher: run chosen agent(s) in parallel if needed
-              │       └─ Each agent: call Ollama, maybe call tools (search, files, RAG…)
-              ├─ Synthesizer (LLM): merge agent outputs into one reply
+              ├─ Loop (reviewer may repeat up to REVIEW_MAX_AGENT_REDOS times):
+              │     ├─ Dispatcher: run chosen agent(s) in parallel if needed
+              │     │     └─ Each agent: call Ollama, maybe call tools (search, files, RAG…)
+              │     ├─ Synthesizer (LLM): merge into a draft reply
+              │     └─ Reviewer (LLM): approve / minor_edit / redo
+              ├─ If max redos: reviewer picks best draft and polishes
               ├─ Save assistant message (SQLite)
               └─ Send "final_answer" event to browser
 ```
@@ -65,7 +68,7 @@ Think of folders as **areas of responsibility**:
 | `app/config.py`      | **Settings**: reads environment variables (from `.env`) like model names and timeouts.                |
 | `app/api/`           | **HTTP routes**: sessions, chat (including WebSocket), documents, settings.                           |
 | `app/agents/`        | **Specialist AIs**: researcher, coder, etc.—each has instructions (prompts) and can use tools.        |
-| `app/orchestration/` | **Brain of the workflow**: planner (decide route), dispatcher (run agents), synthesizer (final text). |
+| `app/orchestration/` | **Brain of the workflow**: planner (decide route), dispatcher (run agents), synthesizer (draft text), reviewer (quality gate + redos). |
 | `app/tools/`         | **Actions** agents can call: web search, read file, query documents, etc.                             |
 | `app/memory/`        | **Context for a session**: recent messages, optional summary, saving messages.                        |
 | `app/llm/`           | **Talking to Ollama**: HTTP client + long text prompts.                                               |
@@ -87,7 +90,8 @@ Most behavior is controlled by **environment variables**—key/value settings th
 Typical things you might set:
 
 - **`OLLAMA_BASE_URL`** — where Ollama listens (from inside Docker, often `http://host.docker.internal:11434`).
-- **`MASTER_MODEL` / `RESEARCHER_MODEL` / `CODER_MODEL`** — which Ollama model names to use.
+- **`MASTER_MODEL` / `RESEARCHER_MODEL` / `CODER_MODEL` / `REVIEWER_MODEL`** — which Ollama model names to use.
+- **`REVIEW_MAX_AGENT_REDOS`** — how many times the reviewer can ask to re-run sub-agents after the first synthesis (default `3`).
 - **`LLM_REQUEST_TIMEOUT` / `AGENT_TIMEOUT_SECONDS`** — how long to wait for Ollama and for a whole agent run.
 
 If you change `.env`, **restart the backend** so it picks up new values.
@@ -147,7 +151,7 @@ You don’t need to memorize this; it helps when reading logs or using a tool li
 | `/health`                             | Simple “is the server up?” + Ollama probe.                                                                     |
 | `/api/sessions`                       | List/create/rename/delete chat sessions; load one session’s messages.                                          |
 | `/api/chat`                           | Non-streaming chat (optional; main UI uses WebSocket).                                                         |
-| **WebSocket** `/ws/chat/{session_id}` | Streaming chat: send JSON `{"message":"..."}`; receive events (`agent_start`, `tool_call`, `final_answer`, …). |
+| **WebSocket** `/ws/chat/{session_id}` | Streaming chat: send JSON `{"message":"..."}`; receive events (`agent_start`, `tool_call`, `agent_done` for researcher/coder/**reviewer**, `final_answer`, …). |
 | `/api/documents`                      | Upload/list/delete documents for RAG.                                                                          |
 | `/api/settings/agents`                | Read/update which model names are used (in-memory for the running process unless you wire persistence).        |
 
