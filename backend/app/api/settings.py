@@ -13,6 +13,7 @@ class AgentModelUpdate(BaseModel):
     master: str | None = None
     researcher: str | None = None
     coder: str | None = None
+    reviewer: str | None = None
 
 
 @router.get("/agents")
@@ -33,4 +34,6 @@ async def update_agent_settings(update: AgentModelUpdate):
         settings.RESEARCHER_MODEL = update.researcher
     if update.coder:
         settings.CODER_MODEL = update.coder
+    if update.reviewer:
+        settings.REVIEWER_MODEL = update.reviewer
     return {"status": "updated", "agents": list_agents()}

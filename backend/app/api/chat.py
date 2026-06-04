@@ -11,8 +11,7 @@ from pydantic import BaseModel
 from app.agents.base import AgentContext
 from app.memory.manager import get_context, add_message
 from app.orchestration.planner import plan
-from app.orchestration.dispatcher import dispatch
-from app.orchestration.synthesizer import synthesize
+from app.orchestration.reviewer import produce_answer_with_review
 from app.database import get_db
 
 logger = logging.getLogger(__name__)
@@ -39,8 +38,9 @@ async def chat_endpoint(req: ChatRequest):
     )
 
     decision = await plan(req.message, context_summary, recent_messages)
-    dispatch_result = await dispatch(decision, context)
-    answer = await synthesize(req.message, decision, dispatch_result, context)
+    answer, dispatch_result = await produce_answer_with_review(
+        req.message, decision, context, event_callback=None,
+    )
 
     await add_message(session_id, "assistant", answer)
     await _auto_title(session_id, req.message)
@@ -100,10 +100,10 @@ async def ws_chat(websocket: WebSocket, session_id: str):
                 "coder_task": decision.coder_task,
             })
 
-            dispatch_result = await dispatch(decision, context, event_callback)
-
-            await locked_send("status", {"message": "Synthesizing answer..."})
-            answer = await synthesize(user_message, decision, dispatch_result, context)
+            await locked_send("status", {"message": "Running agents and review..."})
+            answer, dispatch_result = await produce_answer_with_review(
+                user_message, decision, context, event_callback=event_callback,
+            )
 
             await add_message(session_id, "assistant", answer)
             await _auto_title(session_id, user_message)
